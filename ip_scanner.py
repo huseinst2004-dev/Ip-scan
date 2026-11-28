@@ -6,10 +6,12 @@ Features:
   * Accepts CIDR (192.168.1.0/24), ranges (192.168.1.10-192.168.1.50) or a single IP
   * Fast parallel ping sweep
   * Shows hostname, MAC address, response time and open ports
+  * Scans common ports or a custom list (22,80,8000-8100)
   * Export results to CSV
 
 Run:  py ip_scanner.py
 CLI:  py ip_scanner.py --cli 192.168.1.0/24
+      py ip_scanner.py --cli 192.168.1.0/24 --ports 22,80,8000-8100
 """
 
 import csv
@@ -29,6 +31,8 @@ COMMON_PORTS = [21, 22, 23, 25, 53, 80, 110, 135, 139, 143, 443, 445,
                 3306, 3389, 5900, 8080, 8443]
 NO_WINDOW = 0x08000000 if IS_WINDOWS else 0  # CREATE_NO_WINDOW
 MAX_TARGETS = 65536  # one /16
+MAX_PORTS = 1024  # ports are checked one by one on each host
+FALLBACK_PORTS = (80, 443, 445, 22, 3389)
 
 
 # ---------------------------------------------------------------- core logic
@@ -78,6 +82,28 @@ def parse_targets(text):
     return [str(ipaddress.IPv4Address(text))]
 
 
+def parse_ports(text):
+    """Parse '22,80,8000-8100' into a sorted list of unique ports.
+
+    Raises ValueError for invalid, empty or oversized lists.
+    """
+    ports = set()
+    for part in text.split(","):
+        start, dash, end = part.partition("-")
+        values = [start.strip(), end.strip()] if dash else [start.strip()]
+        if not all(v.isascii() and v.isdigit() for v in values):
+            raise ValueError(f"Invalid port: '{part.strip()}'")
+        low, high = int(values[0]), int(values[-1])
+        if not (1 <= low <= 65535 and 1 <= high <= 65535):
+            raise ValueError("Ports must be between 1 and 65535.")
+        if low > high:
+            low, high = high, low
+        ports.update(range(low, high + 1))
+        if len(ports) > MAX_PORTS:
+            raise ValueError(f"Too many ports. Maximum is {MAX_PORTS:,}.")
+    return sorted(ports)
+
+
 def ping(ip, timeout_ms=800):
     """Ping once. Returns response time in ms, or None if no reply."""
     if IS_WINDOWS:
@@ -100,7 +126,7 @@ def ping(ip, timeout_ms=800):
     return float(m.group(1)) if m else round(elapsed, 1)
 
 
-def tcp_alive(ip, ports=(80, 443, 445, 22, 3389), timeout=0.4):
+def tcp_alive(ip, ports=FALLBACK_PORTS, timeout=0.4):
     """Fallback for hosts that block ping: try a few TCP ports."""
     for p in ports:
         if check_port(ip, p, timeout):
@@ -138,27 +164,33 @@ def get_arp_table():
     return table
 
 
-def scan_host(ip, scan_ports, stop_event):
+def scan_host(ip, ports, stop_event):
+    """Scan one host. An empty port list means ping only."""
     if stop_event.is_set():
         return None
     rtt = ping(ip)
     alive = rtt is not None
-    if not alive and scan_ports:
-        alive = tcp_alive(ip)
+    if not alive and ports:
+        # A short list is also probed, to find hosts that block ping.
+        extra = ports if len(ports) <= 20 else []
+        alive = tcp_alive(ip, dict.fromkeys([*FALLBACK_PORTS, *extra]))
     if not alive:
         return None
     result = {"ip": ip, "rtt": rtt, "hostname": get_hostname(ip),
               "mac": "", "ports": []}
-    if scan_ports and not stop_event.is_set():
-        result["ports"] = [p for p in COMMON_PORTS if check_port(ip, p)]
+    for p in ports:
+        if stop_event.is_set():
+            break
+        if check_port(ip, p):
+            result["ports"].append(p)
     return result
 
 
-def run_scan(targets, scan_ports, workers, stop_event, on_result, on_progress):
+def run_scan(targets, ports, workers, stop_event, on_result, on_progress):
     done = 0
     results = []
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = [pool.submit(scan_host, ip, scan_ports, stop_event)
+        futures = [pool.submit(scan_host, ip, ports, stop_event)
                    for ip in targets]
         for fut in as_completed(futures):
             done += 1
@@ -199,7 +231,7 @@ def run_gui():
     entry = ttk.Entry(top, textvariable=target_var, width=32)
     entry.pack(side="left", padx=6)
     ports_var = tk.BooleanVar(value=True)
-    ttk.Checkbutton(top, text="Scan common ports",
+    ttk.Checkbutton(top, text="Scan ports",
                     variable=ports_var).pack(side="left", padx=6)
     ttk.Label(top, text="Threads:").pack(side="left")
     workers_var = tk.IntVar(value=100)
@@ -209,6 +241,14 @@ def run_gui():
     scan_btn.pack(side="left", padx=6)
     export_btn = ttk.Button(top, text="Export CSV")
     export_btn.pack(side="left")
+
+    # --- port list
+    ports_row = ttk.Frame(root, padding=(10, 0, 10, 6))
+    ports_row.pack(fill="x")
+    ttk.Label(ports_row, text="Ports:").pack(side="left")
+    port_list_var = tk.StringVar(value=",".join(map(str, COMMON_PORTS)))
+    ports_entry = ttk.Entry(ports_row, textvariable=port_list_var)
+    ports_entry.pack(side="left", fill="x", expand=True, padx=6)
 
     ttk.Label(root, padding=(10, 0),
               text="Examples: 192.168.1.0/24   |   192.168.1.1-192.168.1.100"
@@ -284,6 +324,12 @@ def run_gui():
         except ValueError as e:
             messagebox.showerror("Invalid target", str(e))
             return
+        try:
+            ports = (parse_ports(port_list_var.get())
+                     if ports_var.get() else [])
+        except ValueError as e:
+            messagebox.showerror("Invalid ports", str(e))
+            return
         tree.delete(*tree.get_children())
         state["results"].clear()
         state["stop"] = threading.Event()
@@ -295,7 +341,7 @@ def run_gui():
 
         def worker():
             res = run_scan(
-                targets, ports_var.get(), max(1, workers_var.get()),
+                targets, ports, max(1, workers_var.get()),
                 state["stop"],
                 on_result=lambda r: events.put(("result", r)),
                 on_progress=lambda d, t: events.put(("progress", (d, t))))
@@ -355,6 +401,7 @@ def run_gui():
     scan_btn.configure(command=start_scan)
     export_btn.configure(command=export_csv)
     entry.bind("<Return>", lambda e: start_scan())
+    ports_entry.bind("<Return>", lambda e: start_scan())
     tree.bind("<Control-c>", copy_ip)
     tree.bind("<Double-1>", copy_ip)
 
@@ -363,14 +410,14 @@ def run_gui():
 
 
 # ---------------------------------------------------------------- CLI
-def run_cli(target, scan_ports=True):
+def run_cli(target, ports=COMMON_PORTS):
     try:
         targets = parse_targets(target)
     except ValueError as e:
         sys.exit(f"Invalid target: {e}")
     print(f"Scanning {len(targets)} addresses in {target} ...")
     t0 = time.time()
-    results = run_scan(targets, scan_ports, 100, threading.Event(),
+    results = run_scan(targets, ports, 100, threading.Event(),
                        on_result=lambda r: print(f"  [+] {r['ip']} is up"),
                        on_progress=lambda d, t: None)
     print(f"\n{'IP':<16}{'Hostname':<30}{'MAC':<19}{'Ping':<7}Ports")
@@ -388,6 +435,18 @@ if __name__ == "__main__":
         args = [a for a in sys.argv[1:] if a != "--cli"]
         no_ports = "--no-ports" in args
         args = [a for a in args if a != "--no-ports"]
-        run_cli(args[0] if args else get_local_network(), not no_ports)
+        ports = [] if no_ports else COMMON_PORTS
+        if "--ports" in args:
+            if no_ports:
+                sys.exit("Use either --ports or --no-ports, not both.")
+            i = args.index("--ports")
+            if i + 1 >= len(args):
+                sys.exit("Missing value after --ports.")
+            try:
+                ports = parse_ports(args[i + 1])
+            except ValueError as e:
+                sys.exit(f"Invalid ports: {e}")
+            del args[i:i + 2]
+        run_cli(args[0] if args else get_local_network(), ports)
     else:
         run_gui()
