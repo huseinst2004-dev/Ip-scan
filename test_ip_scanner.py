@@ -1,11 +1,74 @@
-"""Unit tests for target parsing. No network traffic is sent.
+"""Unit tests for parsing and port selection. No network traffic is sent.
 
 Run:  py -m unittest -v
 """
 
+import threading
 import unittest
+from unittest import mock
 
-from ip_scanner import MAX_TARGETS, ip_key, parse_targets
+from ip_scanner import (MAX_PORTS, MAX_TARGETS, ip_key, parse_ports,
+                        parse_targets, scan_host)
+
+
+class ParsePortsTests(unittest.TestCase):
+    def test_list_and_range(self):
+        self.assertEqual(parse_ports("22, 80, 8000-8002"),
+                         [22, 80, 8000, 8001, 8002])
+
+    def test_duplicates_are_removed_and_sorted(self):
+        self.assertEqual(parse_ports("80,22,80,21-22"), [21, 22, 80])
+
+    def test_reversed_range_is_swapped(self):
+        self.assertEqual(parse_ports("83-81"), [81, 82, 83])
+
+    def test_boundaries(self):
+        self.assertEqual(parse_ports("1,65535"), [1, 65535])
+
+    def test_limit(self):
+        self.assertEqual(len(parse_ports(f"1-{MAX_PORTS}")), MAX_PORTS)
+        with self.assertRaisesRegex(ValueError, "Too many"):
+            parse_ports(f"1-{MAX_PORTS + 1}")
+
+    def test_invalid_inputs_raise_value_error(self):
+        for text in ["", "  ", "http", "0", "65536", "80,", "-80", "80-",
+                     "1-2-3", "8.0", "\\u00b2"]:
+            with self.subTest(text=text):
+                with self.assertRaises(ValueError):
+                    parse_ports(text)
+
+
+@mock.patch("ip_scanner.get_hostname", return_value="")
+class ScanHostTests(unittest.TestCase):
+    def test_only_selected_ports_are_checked(self, _hostname):
+        with mock.patch("ip_scanner.ping", return_value=1.0), \
+             mock.patch("ip_scanner.check_port",
+                        side_effect=lambda ip, p, *a: p == 8080) as check:
+            result = scan_host("10.0.0.1", [22, 8080], threading.Event())
+        self.assertEqual(result["ports"], [8080])
+        self.assertEqual([c.args[1] for c in check.call_args_list],
+                         [22, 8080])
+
+    def test_no_ports_means_ping_only(self, _hostname):
+        with mock.patch("ip_scanner.ping", return_value=None), \
+             mock.patch("ip_scanner.check_port") as check:
+            self.assertIsNone(scan_host("10.0.0.1", [], threading.Event()))
+        check.assert_not_called()
+
+    def test_custom_port_finds_host_that_blocks_ping(self, _hostname):
+        with mock.patch("ip_scanner.ping", return_value=None), \
+             mock.patch("ip_scanner.check_port",
+                        side_effect=lambda ip, p, *a: p == 9000):
+            result = scan_host("10.0.0.1", [9000], threading.Event())
+        self.assertEqual(result["ports"], [9000])
+
+    def test_stop_interrupts_port_loop(self, _hostname):
+        stop = threading.Event()
+        with mock.patch("ip_scanner.ping", return_value=1.0), \
+             mock.patch("ip_scanner.check_port",
+                        side_effect=lambda *a: stop.set()) as check:
+            scan_host("10.0.0.1", [1, 2, 3], stop)
+        self.assertEqual(check.call_count, 1)
 
 
 class SingleAddressTests(unittest.TestCase):
