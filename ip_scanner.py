@@ -28,6 +28,7 @@ IS_WINDOWS = platform.system() == "Windows"
 COMMON_PORTS = [21, 22, 23, 25, 53, 80, 110, 135, 139, 143, 443, 445,
                 3306, 3389, 5900, 8080, 8443]
 NO_WINDOW = 0x08000000 if IS_WINDOWS else 0  # CREATE_NO_WINDOW
+MAX_TARGETS = 65536  # one /16
 
 
 # ---------------------------------------------------------------- core logic
@@ -43,9 +44,21 @@ def get_local_network():
     return str(ipaddress.ip_network(f"{ip}/24", strict=False))
 
 
+def check_target_count(count):
+    """Reject oversized targets before the address list is built."""
+    if count > MAX_TARGETS:
+        raise ValueError(f"Too many addresses ({count:,}). "
+                         f"Maximum is {MAX_TARGETS:,}.")
+
+
 def parse_targets(text):
-    """Parse CIDR, range 'a-b', range 'a.b.c.d-e' or single IP into a list."""
+    """Parse CIDR, range 'a-b', range 'a.b.c.d-e' or single IP into a list.
+
+    IPv4 only. Raises ValueError for invalid or oversized targets.
+    """
     text = text.strip()
+    if ":" in text:
+        raise ValueError("Only IPv4 targets are supported.")
     if "-" in text:
         start, end = [p.strip() for p in text.split("-", 1)]
         start_ip = ipaddress.IPv4Address(start)
@@ -54,10 +67,12 @@ def parse_targets(text):
         end_ip = ipaddress.IPv4Address(end)
         if end_ip < start_ip:
             start_ip, end_ip = end_ip, start_ip
+        check_target_count(int(end_ip) - int(start_ip) + 1)
         return [str(ipaddress.IPv4Address(i))
                 for i in range(int(start_ip), int(end_ip) + 1)]
     if "/" in text:
-        net = ipaddress.ip_network(text, strict=False)
+        net = ipaddress.IPv4Network(text, strict=False)
+        check_target_count(net.num_addresses)
         hosts = list(net.hosts())
         return [str(h) for h in (hosts or [net.network_address])]
     return [str(ipaddress.IPv4Address(text))]
@@ -269,9 +284,6 @@ def run_gui():
         except ValueError as e:
             messagebox.showerror("Invalid target", str(e))
             return
-        if len(targets) > 65536:
-            messagebox.showerror("Too many", "Maximum is 65,536 addresses.")
-            return
         tree.delete(*tree.get_children())
         state["results"].clear()
         state["stop"] = threading.Event()
@@ -352,7 +364,10 @@ def run_gui():
 
 # ---------------------------------------------------------------- CLI
 def run_cli(target, scan_ports=True):
-    targets = parse_targets(target)
+    try:
+        targets = parse_targets(target)
+    except ValueError as e:
+        sys.exit(f"Invalid target: {e}")
     print(f"Scanning {len(targets)} addresses in {target} ...")
     t0 = time.time()
     results = run_scan(targets, scan_ports, 100, threading.Event(),
