@@ -2,7 +2,9 @@
 
 A network scanner with a GUI and CLI, written in Python with no extra packages.
 
-It shows the **ping time of every host in the same pass as the scan**. The ping that checks whether a host is alive is the same one that gives the time, so there is no extra probe and no added scan time. Hosts that block ping are still found through TCP ports. Used on a real work network.
+It shows the **ping time of every host in the same pass as the scan**. The ping that checks whether a host is alive is the same one that gives the time, so there is no extra probe for it. Hosts that block ping are still found through TCP ports. Used on a real work network.
+
+Measured on a home /24 network (254 addresses, 2 hosts up, Windows): about **5 seconds** with ping time, hostname and MAC (`--no-ports`), and about **23 seconds** with the default port scan. For comparison, a plain parallel `ping` sweep of the same range took about 3 seconds.
 
 - Auto-detects your local network
 - Accepts CIDR, IP ranges or a single IP
